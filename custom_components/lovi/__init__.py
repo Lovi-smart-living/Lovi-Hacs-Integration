@@ -41,6 +41,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     if DOMAIN not in hass.data:
         hass.data[DOMAIN] = {}
 
+    # Keeps the remote-access tunnel token in sync with the Lovi cloud. Exactly
+    # one per Home Assistant: the key is claimed synchronously, before any await,
+    # so entries that set up at the same time cannot start a second one.
+    # Must never stop the integration from loading.
+    if "tunnel_heal_stop" not in hass.data[DOMAIN]:
+        try:
+            hass.data[DOMAIN]["tunnel_heal_stop"] = tunnel_heal.async_start(hass)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("[INIT] Could not start tunnel token check")
+
     coordinator = hass.data[DOMAIN].get("coordinator")
     if coordinator is None:
         _LOGGER.info("[INIT] Coordinator not found, creating new one")
@@ -54,12 +64,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         except Exception as e:
             _LOGGER.error("[INIT] Failed to setup coordinator: %s", e)
         hass.data[DOMAIN]["coordinator"] = coordinator
-        # Keeps the remote-access tunnel token in sync with the Lovi cloud.
-        # Must never stop the integration from loading.
-        try:
-            hass.data[DOMAIN]["tunnel_heal_stop"] = tunnel_heal.async_start(hass)
-        except Exception:  # noqa: BLE001
-            _LOGGER.exception("[INIT] Could not start tunnel token check")
     else:
         _LOGGER.info("[INIT] Existing coordinator found, cloud auth=%s", coordinator.cloud.is_authenticated)
 

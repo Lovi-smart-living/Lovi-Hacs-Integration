@@ -93,8 +93,12 @@ class Supervisor:
         """Return (slug, current options) of the installed cloudflared add-on."""
         raise NotImplementedError
 
-    async def async_apply_options(self, slug: str, options: dict[str, Any]) -> None:
-        """Save options and restart only that add-on."""
+    async def async_save_options(self, slug: str, options: dict[str, Any]) -> None:
+        """Save the add-on's options (does not restart it)."""
+        raise NotImplementedError
+
+    async def async_restart(self, slug: str) -> None:
+        """Restart only that add-on."""
         raise NotImplementedError
 
 
@@ -117,10 +121,13 @@ class TunnelHealer:
         self._post = post_heartbeat
         self._clock = clock
         self._last_applied: float | None = None
+        # Set when a new token was saved but the restart failed: cloudflared is
+        # still running the old token even though its saved options look right.
+        self._restart_pending: str | None = None
 
     async def async_check(self) -> str:
         """Returns what happened: no_credentials, no_addon, request_failed, in_sync,
-        rejected_token, cooldown, applied or apply_failed."""
+        rejected_token, cooldown, applied, apply_failed, restarted or restart_failed."""
         creds = await self._load_credentials()
         if creds is None:
             return "no_credentials"
@@ -129,6 +136,16 @@ class TunnelHealer:
         if found is None:
             return "no_addon"
         slug, options = found
+
+        if self._restart_pending == slug:
+            try:
+                await self._supervisor.async_restart(slug)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.error("Could not restart the cloudflared add-on (will retry): %s", err)
+                return "restart_failed"
+            self._restart_pending = None
+            _LOGGER.warning("cloudflared restarted to pick up the updated tunnel token")
+            return "restarted"
 
         current = options.get(TOKEN_OPTION)
         current = current if isinstance(current, str) else ""
@@ -152,12 +169,18 @@ class TunnelHealer:
             return "cooldown"
 
         try:
-            await self._supervisor.async_apply_options(slug, {**options, TOKEN_OPTION: new_token})
+            await self._supervisor.async_save_options(slug, {**options, TOKEN_OPTION: new_token})
         except Exception as err:  # noqa: BLE001 - must never break the integration
             _LOGGER.error("Could not update the cloudflared add-on: %s", err)
             return "apply_failed"
 
         self._last_applied = now
+        try:
+            await self._supervisor.async_restart(slug)
+        except Exception as err:  # noqa: BLE001
+            self._restart_pending = slug
+            _LOGGER.error("Saved the new tunnel token but could not restart cloudflared (will retry): %s", err)
+            return "restart_failed"
         _LOGGER.warning(
             "Remote-access tunnel token updated from the Lovi cloud (was %s, now %s); cloudflared restarted",
             fingerprint,
@@ -186,19 +209,23 @@ class _HassSupervisor(Supervisor):
         client = self._client()
         for slug in CLOUDFLARED_SLUGS:
             try:
-                options = await client.addons.addon_config(slug)
+                info = await client.addons.addon_info(slug)
             except Exception:  # noqa: BLE001 - not installed under this slug
                 continue
-            if isinstance(options, dict):
-                return slug, options
+            options = getattr(info, "options", None)
+            # An add-on that is installed always has some options. Empty or missing
+            # means "could not read them", which must never look like "no token set".
+            if isinstance(options, dict) and options:
+                return slug, dict(options)
         return None
 
-    async def async_apply_options(self, slug: str, options: dict[str, Any]) -> None:
+    async def async_save_options(self, slug: str, options: dict[str, Any]) -> None:
         from aiohasupervisor.models import AddonsOptions
 
-        client = self._client()
-        await client.addons.set_addon_options(slug, AddonsOptions(config=options))
-        await client.addons.restart_addon(slug)
+        await self._client().addons.set_addon_options(slug, AddonsOptions(config=options))
+
+    async def async_restart(self, slug: str) -> None:
+        await self._client().addons.restart_addon(slug)
 
 
 def async_start(hass: Any) -> Callable[[], None]:
@@ -209,10 +236,19 @@ def async_start(hass: Any) -> Callable[[], None]:
 
     async def load_credentials() -> CloudCredentials | None:
         def _read() -> CloudCredentials | None:
+            from pathlib import Path
+
+            from homeassistant.util.yaml.loader import Secrets
+
             try:
-                configuration = load_yaml(hass.config.path("configuration.yaml"))
+                # configuration.yaml uses !secret tags, so it must be loaded
+                # with a secrets handler or HA refuses to read it.
+                configuration = load_yaml(
+                    hass.config.path("configuration.yaml"), Secrets(Path(hass.config.config_dir))
+                )
                 secrets = load_yaml(hass.config.path("secrets.yaml"))
-            except Exception:  # noqa: BLE001 - hub not provisioned the usual way
+            except Exception as err:  # noqa: BLE001 - hub not provisioned the usual way
+                _LOGGER.warning("Tunnel token check disabled: could not read hub configuration (%s)", err)
                 return None
             return parse_cloud_credentials(configuration, secrets)
 
@@ -241,7 +277,8 @@ def async_start(hass: Any) -> Callable[[], None]:
     async def _tick(_now: Any = None) -> None:
         try:
             result = await healer.async_check()
-            _LOGGER.debug("Tunnel token check: %s", result)
+            log = _LOGGER.debug if result == "in_sync" else _LOGGER.info
+            log("Tunnel token check: %s", result)
         except Exception:  # noqa: BLE001
             _LOGGER.exception("Tunnel token check failed")
 

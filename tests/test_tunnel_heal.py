@@ -28,19 +28,26 @@ CREDS = th.CloudCredentials("https://worker.example/hub/heartbeat", "Bearer " + 
 
 
 class FakeSupervisor(th.Supervisor):
-    def __init__(self, token=OLD, installed=True, fail_apply=False):
+    def __init__(self, token=OLD, installed=True, fail_apply=False, fail_restart=0):
         self.options = {"tunnel_token": token, "additional_hosts": []}
-        self.installed, self.fail_apply = installed, fail_apply
+        self.installed, self.fail_apply, self.fail_restart = installed, fail_apply, fail_restart
         self.applied = []
+        self.restarts = 0
 
     async def async_find_cloudflared(self):
         return ("396f0234_cloudflared", dict(self.options)) if self.installed else None
 
-    async def async_apply_options(self, slug, options):
+    async def async_save_options(self, slug, options):
         if self.fail_apply:
             raise RuntimeError("supervisor down")
         self.applied.append((slug, options))
         self.options = options
+
+    async def async_restart(self, slug):
+        if self.fail_restart:
+            self.fail_restart -= 1
+            raise RuntimeError("add-on busy")
+        self.restarts += 1
 
 
 def healer(supervisor, reply, creds=CREDS, clock=None):
@@ -155,3 +162,76 @@ async def test_empty_addon_token_sends_placeholder_fingerprint():
     h, posts = healer(sup, {"ok": True, "tunnel_token": NEW})
     assert await h.async_check() == "applied"
     assert posts == [{"tunnel_token_fp": "0" * 16}]
+
+
+class _FakeAddons:
+    def __init__(self, behaviour):
+        self._behaviour = behaviour
+
+    async def addon_info(self, slug):
+        result = self._behaviour.get(slug)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+class _Info:
+    def __init__(self, options):
+        self.options = options
+
+
+def _hass_supervisor(behaviour):
+    sup = th._HassSupervisor(hass=None)
+    sup._client = lambda: type("C", (), {"addons": _FakeAddons(behaviour)})()
+    return sup
+
+
+@pytest.mark.asyncio
+async def test_supervisor_reads_options_from_addon_info():
+    opts = {"tunnel_token": OLD, "additional_hosts": []}
+    sup = _hass_supervisor({"396f0234_cloudflared": _Info(opts)})
+    assert await sup.async_find_cloudflared() == ("396f0234_cloudflared", opts)
+
+
+@pytest.mark.asyncio
+async def test_supervisor_treats_empty_or_unreadable_options_as_unknown_not_as_no_token():
+    for bad in ({}, None, "oops"):
+        sup = _hass_supervisor({"396f0234_cloudflared": _Info(bad)})
+        assert await sup.async_find_cloudflared() is None
+    sup = _hass_supervisor({"396f0234_cloudflared": RuntimeError("403"), "9074a9fa_cloudflared": RuntimeError("404")})
+    assert await sup.async_find_cloudflared() is None
+
+
+@pytest.mark.asyncio
+async def test_supervisor_falls_back_to_second_known_slug():
+    opts = {"tunnel_token": OLD}
+    sup = _hass_supervisor({"396f0234_cloudflared": RuntimeError("not installed"), "9074a9fa_cloudflared": _Info(opts)})
+    assert await sup.async_find_cloudflared() == ("9074a9fa_cloudflared", opts)
+
+
+@pytest.mark.asyncio
+async def test_restart_failure_after_save_is_retried_even_though_options_look_in_sync():
+    sup = FakeSupervisor(fail_restart=2)
+    h, _ = healer(sup, {"ok": True})  # cloud: in sync once the token is saved
+    h._post = None
+    replies = iter([{"ok": True, "tunnel_token": NEW}])
+
+    async def post(c, payload):
+        return next(replies, {"ok": True})
+
+    h._post = post
+    assert await h.async_check() == "restart_failed"   # token saved, restart failed
+    assert sup.options["tunnel_token"] == NEW and sup.restarts == 0
+    assert await h.async_check() == "restart_failed"   # still busy, retried
+    assert await h.async_check() == "restarted"        # retried until it works
+    assert sup.restarts == 1
+    assert await h.async_check() == "in_sync"          # and then it stops
+    assert sup.restarts == 1
+
+
+@pytest.mark.asyncio
+async def test_successful_apply_restarts_exactly_once():
+    sup = FakeSupervisor()
+    h, _ = healer(sup, {"ok": True, "tunnel_token": NEW})
+    assert await h.async_check() == "applied"
+    assert sup.restarts == 1
