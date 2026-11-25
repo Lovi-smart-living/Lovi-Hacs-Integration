@@ -22,6 +22,7 @@ from .device import async_delete_device, get_device_id, setup_device
 from .helpers.config import get_device_id as get_device_config_id
 from .helpers.device_config import get_config
 from .services import async_setup_services
+from . import tunnel_heal
 
 _LOGGER = logging.getLogger(__name__)
 NOT_FOUND = "Configuration file for %s not found"
@@ -53,6 +54,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         except Exception as e:
             _LOGGER.error("[INIT] Failed to setup coordinator: %s", e)
         hass.data[DOMAIN]["coordinator"] = coordinator
+        # Keeps the remote-access tunnel token in sync with the Lovi cloud.
+        # Must never stop the integration from loading.
+        try:
+            hass.data[DOMAIN]["tunnel_heal_stop"] = tunnel_heal.async_start(hass)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("[INIT] Could not start tunnel token check")
     else:
         _LOGGER.info("[INIT] Existing coordinator found, cloud auth=%s", coordinator.cloud.is_authenticated)
 
@@ -154,6 +161,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
             await coordinator.async_cleanup()
             hass.data[DOMAIN].pop("coordinator", None)
             hass.data[DOMAIN].pop("cloud", None)
+            stop_tunnel_heal = hass.data[DOMAIN].pop("tunnel_heal_stop", None)
+            if stop_tunnel_heal is not None:
+                stop_tunnel_heal()
 
     return True
 
