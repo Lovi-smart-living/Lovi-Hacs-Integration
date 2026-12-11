@@ -22,7 +22,7 @@ from .device import async_delete_device, get_device_id, setup_device
 from .helpers.config import get_device_id as get_device_config_id
 from .helpers.device_config import get_config
 from .services import async_setup_services
-from . import tunnel_heal
+from . import activity, tunnel_heal
 
 _LOGGER = logging.getLogger(__name__)
 NOT_FOUND = "Configuration file for %s not found"
@@ -50,6 +50,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
             hass.data[DOMAIN]["tunnel_heal_stop"] = tunnel_heal.async_start(hass)
         except Exception:  # noqa: BLE001
             _LOGGER.exception("[INIT] Could not start tunnel token check")
+
+    # Records what changed in the home and who or what caused it. One per Home
+    # Assistant, claimed before any await. Must never stop the integration
+    # from loading.
+    if "activity_stop" not in hass.data[DOMAIN]:
+        try:
+            hass.data[DOMAIN]["activity_stop"] = activity.async_start(hass, DOMAIN)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("[INIT] Could not start home activity")
 
     coordinator = hass.data[DOMAIN].get("coordinator")
     if coordinator is None:
@@ -168,6 +177,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
             stop_tunnel_heal = hass.data[DOMAIN].pop("tunnel_heal_stop", None)
             if stop_tunnel_heal is not None:
                 stop_tunnel_heal()
+            stop_activity = hass.data[DOMAIN].pop("activity_stop", None)
+            if stop_activity is not None:
+                stop_activity()
 
     return True
 
