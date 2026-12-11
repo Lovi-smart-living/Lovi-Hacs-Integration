@@ -1,5 +1,7 @@
 """Activity tests that run inside a real Home Assistant test instance."""
 
+from datetime import timedelta
+
 import pytest
 from homeassistant.core import Context
 
@@ -9,6 +11,15 @@ from custom_components.lovi.const import DOMAIN
 pytestmark = pytest.mark.usefixtures("enable_custom_integrations")
 
 RAVI = {"id": "user-ravi", "name": "Ravi", "source": "app"}
+
+
+@pytest.fixture(autouse=True)
+def own_database(tmp_path, monkeypatch):
+    """Each test gets its own database file. HA's test config folder is shared."""
+    import custom_components.lovi.activity as activity
+
+    # hass.config.path() joins with an absolute path by returning that path.
+    monkeypatch.setattr(activity, "DB_FILENAME", str(tmp_path / "lovi_activity.db"))
 
 
 @pytest.fixture
@@ -34,8 +45,14 @@ def fake_light(hass):
     hass.services.async_register("light", "turn_off", turn_off)
 
 
+def nid(client):
+    """Next message id for this connection. HA needs ids that keep rising."""
+    client._lovi_next_id = getattr(client, "_lovi_next_id", 1000) + 1
+    return client._lovi_next_id
+
+
 async def recent(client, **extra):
-    await client.send_json({"id": 99, "type": "lovi/activity/recent", **extra})
+    await client.send_json({"id": nid(client), "type": "lovi/activity/recent", **extra})
     msg = await client.receive_json()
     assert msg["success"], msg
     return msg["result"]["events"]
@@ -198,3 +215,155 @@ async def test_stop_removes_listeners_and_state(hass):
     hass.states.async_set("light.x", "on")
     await hass.async_block_till_done()
     assert list(runtime.events) == []
+
+
+# --- database ----------------------------------------------------------------
+
+
+async def _wait_for_db(hass, runtime):
+    for _ in range(50):
+        await hass.async_block_till_done()
+        if runtime.store is not None:
+            return
+    raise AssertionError("database did not open")
+
+
+async def _flush(hass, runtime):
+    batch = runtime.take_pending()
+    await hass.async_add_executor_job(runtime.store.insert_many, batch)
+
+
+async def _list(client, msg_id, **extra):
+    await client.send_json({"id": msg_id, "type": "lovi/activity/list", **extra})
+    msg = await client.receive_json()
+    assert msg["success"], msg
+    return msg["result"]
+
+
+async def test_list_reads_from_the_database(hass, hass_ws_client, started, fake_light):
+    await _wait_for_db(hass, started)
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {"id": 1, "type": "lovi/control", "actor": RAVI, "domain": "light", "service": "turn_on"}
+    )
+    assert (await client.receive_json())["success"]
+    await hass.async_block_till_done()
+    await _flush(hass, started)
+
+    result = await _list(client, 2)
+    assert len(result["events"]) == 1
+    event = result["events"][0]
+    assert event["cause"] == "person" and event["actor_name"] == "Ravi"
+    assert event["id"] >= 1
+    assert result["next_before_id"] is None
+
+    assert (await _list(client, 3, actor_id="someone-else"))["events"] == []
+    assert len((await _list(client, 4, entity_id="light.hall"))["events"]) == 1
+
+
+async def test_list_by_area_uses_the_registry(hass, hass_ws_client, started):
+    from homeassistant.helpers import area_registry as ar
+    from homeassistant.helpers import entity_registry as er
+
+    await _wait_for_db(hass, started)
+    hall = ar.async_get(hass).async_create("Hall")
+    ents = er.async_get(hass)
+    in_hall = ents.async_get_or_create("light", "test", "hall-1")
+    ents.async_update_entity(in_hall.entity_id, area_id=hall.id)
+    elsewhere = ents.async_get_or_create("light", "test", "bed-1")
+
+    for entity_id in (in_hall.entity_id, elsewhere.entity_id):
+        hass.states.async_set(entity_id, "off")
+        hass.states.async_set(entity_id, "on")
+    await hass.async_block_till_done()
+    await _flush(hass, started)
+
+    client = await hass_ws_client(hass)
+    events = (await _list(client, 1, area_ids=[hall.id]))["events"]
+    assert [e["entity_id"] for e in events] == [in_hall.entity_id]
+    assert events[0]["area_id"] == hall.id
+    assert (await _list(client, 2, area_ids=["no-such-room"]))["events"] == []
+
+
+async def test_paging(hass, hass_ws_client, started):
+    await _wait_for_db(hass, started)
+    for i in range(5):
+        hass.states.async_set("light.p", "off" if i % 2 else "on")
+    await hass.async_block_till_done()
+    await _flush(hass, started)
+    client = await hass_ws_client(hass)
+    first = await _list(client, 1, limit=2)
+    assert len(first["events"]) == 2 and first["next_before_id"]
+    second = await _list(client, 2, limit=2, before_id=first["next_before_id"])
+    assert all(e["id"] < first["next_before_id"] for e in second["events"])
+
+
+async def test_clear_one_person_then_all(hass, hass_ws_client, started, fake_light):
+    await _wait_for_db(hass, started)
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {"id": 1, "type": "lovi/control", "actor": RAVI, "domain": "light", "service": "turn_on"}
+    )
+    await client.receive_json()
+    hass.states.async_set("light.hall", "off")  # wall switch
+    await hass.async_block_till_done()
+    await _flush(hass, started)
+
+    await client.send_json({"id": 2, "type": "lovi/activity/clear", "actor_id": "user-ravi"})
+    msg = await client.receive_json()
+    assert msg["success"] and msg["result"]["removed"] == 1
+    remaining = (await _list(client, 3))["events"]
+    assert [e["cause"] for e in remaining] == ["device"]
+    assert all(e["actor_id"] != "user-ravi" for e in await recent(client))
+
+    await client.send_json({"id": nid(client), "type": "lovi/activity/clear"})
+    assert (await client.receive_json())["result"]["removed"] == 1
+    assert (await _list(client, nid(client)))["events"] == []
+    assert await recent(client) == []
+
+
+async def test_history_survives_a_restart(hass, hass_ws_client):
+    hass.data.setdefault(DOMAIN, {})
+    stop = async_start(hass, DOMAIN)
+    runtime = hass.data[DOMAIN][DATA_KEY]
+    await _wait_for_db(hass, runtime)
+    hass.states.async_set("light.keep", "off")
+    hass.states.async_set("light.keep", "on")
+    await hass.async_block_till_done()
+    stop()  # writes what is waiting, then closes
+    await hass.async_block_till_done()
+
+    stop2 = async_start(hass, DOMAIN)
+    runtime2 = hass.data[DOMAIN][DATA_KEY]
+    await _wait_for_db(hass, runtime2)
+    client = await hass_ws_client(hass)
+    events = (await _list(client, 1, entity_id="light.keep"))["events"]
+    assert len(events) == 1 and events[0]["cause"] == "device"
+    stop2()
+    await hass.async_block_till_done()
+
+
+async def test_write_failure_keeps_events_for_retry(hass, started):
+    await _wait_for_db(hass, started)
+
+    def broken(_batch):
+        raise OSError("disk full")
+
+    real = started.store.insert_many
+    started.store.insert_many = broken
+    hass.states.async_set("light.r", "off")
+    hass.states.async_set("light.r", "on")
+    await hass.async_block_till_done()
+    # Run the same flush the timer runs.
+    from homeassistant.util import dt as dt_util
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=6))
+    await hass.async_block_till_done()
+    assert len(started.pending) == 1  # put back, not lost
+
+    started.store.insert_many = real
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=12))
+    await hass.async_block_till_done()
+    assert len(started.pending) == 0
+    assert started.store.count() == 1

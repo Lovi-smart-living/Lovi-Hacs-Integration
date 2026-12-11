@@ -2,7 +2,12 @@
 
   lovi/info             version and features, so the Lovi cloud can tell old hubs apart
   lovi/control          call a service and remember which person asked for it
-  lovi/activity/recent  newest recorded changes (prototype: memory only)
+  lovi/activity/recent  newest changes from memory (fast, lost on restart)
+  lovi/activity/list    changes from the database, with filters and paging
+  lovi/activity/clear   delete all history, or one person's history
+
+The Lovi worker limits what a member or guest may read. For a member it sends
+`area_ids` or `entity_ids` for their rooms. This hub does not know roles.
 
 All commands need an admin connection. The Lovi worker is the one that checks
 the person's role and fills in `actor` from the signed login token. The app
@@ -35,6 +40,8 @@ def async_register_commands(hass: HomeAssistant, domain: str) -> None:
     websocket_api.async_register_command(hass, ws_info)
     websocket_api.async_register_command(hass, ws_control)
     websocket_api.async_register_command(hass, ws_recent)
+    websocket_api.async_register_command(hass, ws_list)
+    websocket_api.async_register_command(hass, ws_clear)
 
 
 def _runtime(hass: HomeAssistant):
@@ -124,3 +131,106 @@ async def ws_recent(hass: HomeAssistant, connection: websocket_api.ActiveConnect
         connection.send_error(msg["id"], "not_ready", "Activity is not running")
         return
     connection.send_result(msg["id"], {"events": runtime.recent(msg["limit"], msg.get("entity_id"))})
+
+
+_ID = vol.All(str, vol.Length(min=1, max=255))
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "lovi/activity/list",
+        vol.Optional("limit", default=50): vol.All(int, vol.Range(min=1, max=500)),
+        vol.Optional("entity_id"): _ID,
+        vol.Optional("entity_ids"): vol.All([_ID], vol.Length(max=1000)),
+        vol.Optional("area_id"): _ID,
+        vol.Optional("area_ids"): vol.All([_ID], vol.Length(max=200)),
+        vol.Optional("actor_id"): _ID,
+        vol.Optional("since"): vol.Coerce(float),
+        vol.Optional("until"): vol.Coerce(float),
+        vol.Optional("before_id"): vol.All(int, vol.Range(min=1)),
+    }
+)
+@websocket_api.async_response
+async def ws_list(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    runtime = _runtime(hass)
+    if runtime is None:
+        connection.send_error(msg["id"], "not_ready", "Activity is not running")
+        return
+    if runtime.store is None:
+        connection.send_error(msg["id"], "no_database", "Activity history is not available yet")
+        return
+
+    entity_ids = msg.get("entity_ids")
+    area_ids = msg.get("area_ids")
+    if area_ids is not None:
+        # Rooms are turned into entity ids here, from the current registry.
+        # A device moved to another room shows its old events in the new room.
+        from_areas = _entities_in_areas(hass, set(area_ids))
+        entity_ids = from_areas if entity_ids is None else [e for e in entity_ids if e in set(from_areas)]
+
+    try:
+        events = await hass.async_add_executor_job(
+            lambda: runtime.store.list(
+                entity_id=msg.get("entity_id"),
+                entity_ids=entity_ids,
+                area_id=msg.get("area_id"),
+                actor_id=msg.get("actor_id"),
+                since=msg.get("since"),
+                until=msg.get("until"),
+                before_id=msg.get("before_id"),
+                limit=msg["limit"],
+            )
+        )
+    except Exception:  # noqa: BLE001
+        _LOGGER.exception("[ACTIVITY] Could not read history")
+        connection.send_error(msg["id"], "read_failed", "Could not read history")
+        return
+    next_cursor = events[-1]["id"] if len(events) == msg["limit"] else None
+    connection.send_result(msg["id"], {"events": events, "next_before_id": next_cursor})
+
+
+def _entities_in_areas(hass: HomeAssistant, area_ids: set[str]) -> list[str]:
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    devices = dr.async_get(hass)
+    out: list[str] = []
+    for entry in er.async_get(hass).entities.values():
+        area = entry.area_id
+        if area is None and entry.device_id:
+            device = devices.async_get(entry.device_id)
+            area = device.area_id if device else None
+        if area in area_ids:
+            out.append(entry.entity_id)
+    return out
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "lovi/activity/clear",
+        vol.Optional("actor_id"): _ID,
+    }
+)
+@websocket_api.async_response
+async def ws_clear(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    runtime = _runtime(hass)
+    if runtime is None:
+        connection.send_error(msg["id"], "not_ready", "Activity is not running")
+        return
+    actor_id = msg.get("actor_id")
+    runtime.forget(actor_id)
+    removed = 0
+    if runtime.store is not None:
+        try:
+            store = runtime.store
+            removed = await hass.async_add_executor_job(
+                store.clear if actor_id is None else (lambda: store.clear_actor(actor_id))
+            )
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("[ACTIVITY] Could not clear history")
+            connection.send_error(msg["id"], "clear_failed", "Could not clear history")
+            return
+    _LOGGER.info("[ACTIVITY] History cleared (%s)", "one person" if actor_id else "all")
+    connection.send_result(msg["id"], {"removed": removed})
