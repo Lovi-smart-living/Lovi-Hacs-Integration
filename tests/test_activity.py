@@ -81,7 +81,7 @@ async def test_control_records_the_person(hass, hass_ws_client, started, fake_li
     )
     msg = await client.receive_json()
     assert msg["success"], msg
-    assert msg["result"]["context_id"]
+    assert msg["result"]["context"]["id"]  # same shape as call_service
     await hass.async_block_till_done()
 
     events = await recent(client)
@@ -119,7 +119,7 @@ async def test_automation_started_by_a_person(hass, hass_ws_client, started, fak
         {"id": 1, "type": "lovi/control", "actor": RAVI, "domain": "light", "service": "turn_on"}
     )
     msg = await client.receive_json()
-    person_context = msg["result"]["context_id"]
+    person_context = msg["result"]["context"]["id"]
 
     run_context = Context(parent_id=person_context)
     hass.bus.async_fire(
@@ -174,7 +174,7 @@ async def test_control_rejects_bad_requests(hass, hass_ws_client, started, fake_
         return await client.receive_json()
 
     assert (await call(domain="homeassistant", service="restart"))["error"]["code"] == "domain_not_allowed"
-    assert (await call(service="no_such_service"))["error"]["code"] == "service_not_found"
+    assert (await call(service="no_such_service"))["error"]["code"] == "not_found"  # same code as call_service
     assert (await call(actor={"id": ""}))["error"]["code"] == "invalid_actor"
     assert (await call(actor={"id": "u", "source": "hacker"}))["error"]["code"] == "invalid_actor"
 
@@ -201,7 +201,7 @@ async def test_service_error_is_returned(hass, hass_ws_client, started):
         {"id": 1, "type": "lovi/control", "actor": RAVI, "domain": "light", "service": "turn_on"}
     )
     msg = await client.receive_json()
-    assert msg["error"]["code"] == "service_failed"
+    assert msg["error"]["code"] == "home_assistant_error"  # same code as call_service
     assert "device offline" in msg["error"]["message"]
 
 
@@ -460,3 +460,50 @@ async def test_stats_command(hass, hass_ws_client, started):
     assert msg["result"]["database"] is True
     assert msg["result"]["rows"] == 0
     assert msg["result"]["retention_days"] == 90
+
+
+async def test_control_errors_match_call_service(hass, hass_ws_client, started):
+    """The worker swaps call_service for lovi/control, so the app must see the same answers."""
+    import voluptuous as vol
+    from homeassistant.exceptions import ServiceValidationError
+
+    async def invalid(call):
+        raise vol.Invalid("bad brightness")
+
+    async def validation(call):
+        raise ServiceValidationError("not allowed now")
+
+    hass.services.async_register("light", "bad_format", invalid)
+    hass.services.async_register("light", "bad_value", validation)
+    client = await hass_ws_client(hass)
+
+    async def both(service, msg_id):
+        await client.send_json({"id": msg_id, "type": "call_service", "domain": "light", "service": service})
+        plain = await client.receive_json()
+        await client.send_json(
+            {"id": msg_id + 1, "type": "lovi/control", "actor": RAVI, "domain": "light", "service": service}
+        )
+        ours = await client.receive_json()
+        return plain, ours
+
+    for i, service in enumerate(["bad_format", "bad_value", "missing"]):
+        plain, ours = await both(service, 10 + i * 2)
+        assert plain["success"] is False and ours["success"] is False
+        assert ours["error"]["code"] == plain["error"]["code"], service
+
+
+async def test_control_result_matches_call_service(hass, hass_ws_client, started, fake_light):
+    client = await hass_ws_client(hass)
+    await client.send_json({"id": 1, "type": "call_service", "domain": "light", "service": "turn_on"})
+    plain = await client.receive_json()
+    await client.send_json({"id": 2, "type": "lovi/control", "actor": RAVI, "domain": "light", "service": "turn_on"})
+    ours = await client.receive_json()
+    assert set(ours["result"]) == set(plain["result"]) == {"context"}
+    assert set(ours["result"]["context"]) == set(plain["result"]["context"])
+
+
+async def test_info_lists_control_domains(hass, hass_ws_client, started):
+    client = await hass_ws_client(hass)
+    await client.send_json({"id": 1, "type": "lovi/info"})
+    result = (await client.receive_json())["result"]
+    assert "light" in result["control_domains"] and "homeassistant" not in result["control_domains"]

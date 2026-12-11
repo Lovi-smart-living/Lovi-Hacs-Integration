@@ -22,8 +22,9 @@ from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
-from homeassistant.core import Context, HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError, ServiceNotFound, ServiceValidationError
+from homeassistant.helpers import config_validation as cv
 
 from .attribution import CONTROL_DOMAINS, group_members, parse_actor, target_entity_ids
 
@@ -64,7 +65,10 @@ async def ws_info(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
 
     integration = await async_get_integration(hass, DOMAIN)
     features = list(FEATURES) if _runtime(hass) is not None else []
-    connection.send_result(msg["id"], {"version": str(integration.version), "features": features})
+    connection.send_result(
+        msg["id"],
+        {"version": str(integration.version), "features": features, "control_domains": sorted(CONTROL_DOMAINS)},
+    )
 
 
 @websocket_api.require_admin
@@ -75,11 +79,18 @@ async def ws_info(hass: HomeAssistant, connection: websocket_api.ActiveConnectio
         vol.Required("domain"): str,
         vol.Required("service"): str,
         vol.Optional("service_data", default=dict): dict,
-        vol.Optional("target"): dict,
+        vol.Optional("target"): cv.ENTITY_SERVICE_FIELDS,
     }
 )
 @websocket_api.async_response
 async def ws_control(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Call a service like Home Assistant's own `call_service`, and remember who asked.
+
+    The Lovi worker turns the app's `call_service` into this command, so the
+    result and the error codes must be the same as `call_service`:
+    result {"context": ...}; errors not_found, invalid_format,
+    service_validation_error, home_assistant_error, unknown_error.
+    """
     runtime = _runtime(hass)
     if runtime is None:
         connection.send_error(msg["id"], "not_ready", "Activity is not running")
@@ -95,16 +106,19 @@ async def ws_control(hass: HomeAssistant, connection: websocket_api.ActiveConnec
     if domain not in CONTROL_DOMAINS:
         connection.send_error(msg["id"], "domain_not_allowed", f"{domain} cannot be controlled this way")
         return
-    if not hass.services.has_service(domain, service):
-        connection.send_error(msg["id"], "service_not_found", f"{domain}.{service} does not exist")
-        return
 
-    ctx = Context(user_id=connection.user.id)
+    ctx = connection.context(msg)
     # Remember the person before the call. State changes can arrive before the
     # call returns.
-    runtime.tracker.add_control(ctx.id, actor)
-    # Slow devices confirm after Home Assistant drops the context (5 s).
-    runtime.tracker.expect(ctx.id, actor, service, _with_group_members(hass, target_entity_ids(msg["service_data"], msg.get("target"))))
+    try:
+        runtime.tracker.add_control(ctx.id, actor)
+        # Slow devices confirm after Home Assistant drops the context (5 s).
+        runtime.tracker.expect(
+            ctx.id, actor, service, _with_group_members(hass, target_entity_ids(msg["service_data"], msg.get("target")))
+        )
+    except Exception:  # noqa: BLE001 - attribution must never block the command
+        _LOGGER.exception("[ACTIVITY] Could not remember who sent a command")
+
     try:
         await hass.services.async_call(
             domain,
@@ -114,10 +128,27 @@ async def ws_control(hass: HomeAssistant, connection: websocket_api.ActiveConnec
             context=ctx,
             target=msg.get("target"),
         )
+    except ServiceNotFound as err:
+        if err.domain == domain and err.service == service:
+            connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, f"Service {domain}.{service} not found.")
+        else:
+            connection.send_error(
+                msg["id"],
+                websocket_api.ERR_HOME_ASSISTANT_ERROR,
+                f"Service {err.domain}.{err.service} called service {domain}.{service} which was not found.",
+            )
+    except vol.Invalid as err:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
+    except ServiceValidationError as err:
+        connection.send_error(msg["id"], websocket_api.ERR_SERVICE_VALIDATION_ERROR, f"Validation error: {err}")
     except HomeAssistantError as err:
-        connection.send_error(msg["id"], "service_failed", str(err))
-        return
-    connection.send_result(msg["id"], {"context_id": ctx.id})
+        _LOGGER.error("Error during service call to %s.%s: %s", domain, service, err)
+        connection.send_error(msg["id"], websocket_api.ERR_HOME_ASSISTANT_ERROR, str(err))
+    except Exception as err:  # noqa: BLE001
+        _LOGGER.exception("Unexpected exception in lovi/control")
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, str(err))
+    else:
+        connection.send_result(msg["id"], {"context": ctx})
 
 
 @websocket_api.require_admin
