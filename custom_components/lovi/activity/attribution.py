@@ -28,7 +28,7 @@ Slow devices: Home Assistant keeps a command's context on an entity for only
 5 seconds (CONTEXT_RECENT_TIME_SECONDS). Some Tuya devices confirm later than
 that, so the change arrives with a fresh context and looks like a wall switch.
 For those, a second rule applies: if a Lovi command for the same entity asked
-for this result in the last EXPECT_WINDOW_SECONDS, the change is credited to
+for this result in the last EXPECT_WINDOW_SECONDS (45 s), the change is credited to
 that person with ``matched_by = "time"``. A match by context is
 ``matched_by = "context"``. Each command can be matched once per entity.
 """
@@ -90,7 +90,9 @@ MAX_FIELD_LENGTH = 64
 
 MATCHED_BY_CONTEXT = "context"
 MATCHED_BY_TIME = "time"
-EXPECT_WINDOW_SECONDS = 20.0
+# Tuya devices in polling mode report every 30 s (device.py _CACHE_TIMEOUT).
+# Measured on a real hub: 12 s from command to state change.
+EXPECT_WINDOW_SECONDS = 45.0
 MAX_EXPECTATIONS = 500
 
 # The states a service is expected to produce. A service not listed here
