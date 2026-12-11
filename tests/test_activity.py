@@ -417,3 +417,46 @@ async def test_fast_device_is_matched_by_context(hass, hass_ws_client, started, 
     events = await recent(client, entity_id="light.hall")
     assert [e["cause"] for e in events] == ["device", "device", "person"]
     assert events[2]["matched_by"] == "context"
+
+
+async def test_group_is_not_recorded_twice(hass, hass_ws_client, started):
+    hass.states.async_set("light.cob_a", "off")
+    hass.states.async_set("light.cob_b", "off")
+    hass.states.async_set("light.office_cobs", "off", {"group_entities": ["light.cob_a", "light.cob_b"]})
+    hass.states.async_set("light.office_cobs", "on", {"group_entities": ["light.cob_a", "light.cob_b"]})
+    hass.states.async_set("light.cob_a", "on")
+    hass.states.async_set("light.cob_b", "on")
+    await hass.async_block_till_done()
+    client = await hass_ws_client(hass)
+    assert sorted(e["entity_id"] for e in await recent(client)) == ["light.cob_a", "light.cob_b"]
+
+
+async def test_command_to_a_group_credits_its_members(hass, hass_ws_client, started):
+    async def slow(call):
+        return None
+
+    hass.services.async_register("light", "turn_on", slow)
+    hass.states.async_set("light.cob_a", "off")
+    hass.states.async_set("light.office_cobs", "off", {"entity_id": ["light.cob_a"]})
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {"id": 1, "type": "lovi/control", "actor": RAVI, "domain": "light", "service": "turn_on",
+         "target": {"entity_id": "light.office_cobs"}}
+    )
+    assert (await client.receive_json())["success"]
+    hass.states.async_set("light.cob_a", "on")  # member reports later, fresh context
+    await hass.async_block_till_done()
+    event = (await recent(client))[0]
+    assert event["entity_id"] == "light.cob_a"
+    assert event["cause"] == "person" and event["matched_by"] == "time"
+
+
+async def test_stats_command(hass, hass_ws_client, started):
+    await _wait_for_db(hass, started)
+    client = await hass_ws_client(hass)
+    await client.send_json({"id": 1, "type": "lovi/activity/stats"})
+    msg = await client.receive_json()
+    assert msg["success"]
+    assert msg["result"]["database"] is True
+    assert msg["result"]["rows"] == 0
+    assert msg["result"]["retention_days"] == 90

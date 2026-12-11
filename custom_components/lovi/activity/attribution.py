@@ -120,6 +120,23 @@ def _state_matches(service: str, new_state: str) -> bool:
     return expected is None or new_state in expected
 
 
+def group_members(attributes: Any) -> list[str] | None:
+    """Members of a group entity, or None if it is not a group.
+
+    Home Assistant groups and light groups list members in ``entity_id``.
+    MQTT (Zigbee2MQTT) groups list them in ``group_entities``. A group's state
+    is made from its members, so recording both would show one change several
+    times. Lovi records the members only.
+    """
+    if not isinstance(attributes, dict):
+        return None
+    for key in ("entity_id", "group_entities"):
+        value = attributes.get(key)
+        if isinstance(value, (list, tuple)) and value:
+            return [v for v in value if isinstance(v, str)]
+    return None
+
+
 def target_entity_ids(service_data: Any, target: Any) -> list[str]:
     """Entity ids named directly in a service call. Areas and devices are not expanded."""
     out: list[str] = []

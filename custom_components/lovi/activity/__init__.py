@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 from .attribution import (
     CONTROLLABLE_DOMAINS,
+    group_members,
     KIND_AUTOMATION,
     KIND_SCRIPT,
     ContextTracker,
@@ -34,7 +35,7 @@ _LOGGER = logging.getLogger(__name__)
 
 DATA_KEY = "activity"
 BUFFER_SIZE = 500
-FEATURES = ["control", "activity_recent", "activity_list", "activity_clear"]
+FEATURES = ["control", "activity_recent", "activity_list", "activity_clear", "activity_stats"]
 
 DB_FILENAME = "lovi_activity.db"
 FLUSH_INTERVAL_SECONDS = 5
@@ -219,6 +220,8 @@ def async_start(hass: Any, domain: str) -> Callable[[], None]:
             entity_id = data.get("entity_id", "")
             if old is None or new is None or old.state == new.state:
                 return
+            if group_members(new.attributes) is not None:
+                return  # the members are recorded instead
             ctx = event.context
             runtime.record_state_change(
                 entity_id=entity_id,

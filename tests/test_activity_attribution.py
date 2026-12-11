@@ -326,3 +326,12 @@ def test_target_entity_ids():
     assert at.target_entity_ids({}, {"area_id": "hall"}) == []
     assert at.target_entity_ids({"entity_id": "all"}, None) == []
     assert at.target_entity_ids(None, None) == []
+
+
+def test_group_members():
+    assert at.group_members({"entity_id": ["light.a", "light.b"]}) == ["light.a", "light.b"]
+    assert at.group_members({"group_entities": ["light.a"]}) == ["light.a"]
+    assert at.group_members({"entity_id": "light.a"}) is None  # not a group
+    assert at.group_members({"entity_id": []}) is None
+    assert at.group_members({"brightness": 5}) is None
+    assert at.group_members(None) is None

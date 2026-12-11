@@ -205,3 +205,49 @@ def test_version_1_database_is_migrated(tmp_path):
     check = sqlite3.connect(str(path))
     assert check.execute("PRAGMA user_version").fetchone()[0] == st.SCHEMA_VERSION
     check.close()
+
+
+def test_version_2_database_drops_the_extra_indexes(tmp_path):
+    path = tmp_path / "v2.db"
+    s = st.ActivityStore(str(path))
+    s.open()
+    s.close()
+    conn = sqlite3.connect(str(path))
+    conn.execute("CREATE INDEX idx_events_area ON events (area_id, id)")
+    conn.execute("CREATE INDEX idx_events_ts ON events (ts)")
+    conn.execute("INSERT INTO events (ts, entity_id, cause) VALUES (1.0, 'light.kept', 'device')")
+    conn.execute("PRAGMA user_version=2")
+    conn.commit()
+    conn.close()
+    s = st.ActivityStore(str(path))
+    s.open()
+    assert s.list()[0]["entity_id"] == "light.kept"
+    s.close()
+    conn = sqlite3.connect(str(path))
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert "idx_events_area" not in names and "idx_events_ts" not in names
+    assert "idx_events_entity" in names and "idx_events_actor" in names
+    conn.close()
+
+
+def test_only_the_newest_damaged_file_is_kept(tmp_path):
+    path = tmp_path / "lovi_activity.db"
+    for stamp in ("1000", "2000", "3000"):
+        (tmp_path / f"lovi_activity.db.damaged-{stamp}").write_bytes(b"x")
+        (tmp_path / f"lovi_activity.db.damaged-{stamp}-wal").write_bytes(b"x")
+    path.write_bytes(b"not a database" * 100)
+    s = st.ActivityStore(str(path))
+    s.open()
+    s.close()
+    left = sorted(p.name for p in tmp_path.glob("lovi_activity.db.damaged-*"))
+    assert len({n.split("damaged-")[1].split("-")[0] for n in left}) == 1
+    assert all("1000" not in n and "2000" not in n and "3000" not in n for n in left)
+
+
+def test_stats(store):
+    store.insert_many([ev(0), ev(5)])
+    stats = store.stats()
+    assert stats["rows"] == 2
+    assert stats["oldest_ts"] == NOW and stats["newest_ts"] == NOW + 5
+    assert stats["file_bytes"] > 0
+    assert stats["max_rows"] == st.DEFAULT_MAX_ROWS

@@ -5,6 +5,7 @@
   lovi/activity/recent  newest changes from memory (fast, lost on restart)
   lovi/activity/list    changes from the database, with filters and paging
   lovi/activity/clear   delete all history, or one person's history
+  lovi/activity/stats   number of rows, oldest and newest, file size
 
 The Lovi worker limits what a member or guest may read. For a member it sends
 `area_ids` or `entity_ids` for their rooms. This hub does not know roles.
@@ -24,7 +25,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
-from .attribution import CONTROL_DOMAINS, parse_actor, target_entity_ids
+from .attribution import CONTROL_DOMAINS, group_members, parse_actor, target_entity_ids
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -42,6 +43,7 @@ def async_register_commands(hass: HomeAssistant, domain: str) -> None:
     websocket_api.async_register_command(hass, ws_recent)
     websocket_api.async_register_command(hass, ws_list)
     websocket_api.async_register_command(hass, ws_clear)
+    websocket_api.async_register_command(hass, ws_stats)
 
 
 def _runtime(hass: HomeAssistant):
@@ -102,7 +104,7 @@ async def ws_control(hass: HomeAssistant, connection: websocket_api.ActiveConnec
     # call returns.
     runtime.tracker.add_control(ctx.id, actor)
     # Slow devices confirm after Home Assistant drops the context (5 s).
-    runtime.tracker.expect(ctx.id, actor, service, target_entity_ids(msg["service_data"], msg.get("target")))
+    runtime.tracker.expect(ctx.id, actor, service, _with_group_members(hass, target_entity_ids(msg["service_data"], msg.get("target"))))
     try:
         await hass.services.async_call(
             domain,
@@ -236,3 +238,33 @@ async def ws_clear(hass: HomeAssistant, connection: websocket_api.ActiveConnecti
             return
     _LOGGER.info("[ACTIVITY] History cleared (%s)", "one person" if actor_id else "all")
     connection.send_result(msg["id"], {"removed": removed})
+
+
+def _with_group_members(hass: HomeAssistant, entity_ids: list[str]) -> list[str]:
+    """Add the members of any group, so a command to a group credits its members."""
+    out = list(entity_ids)
+    for entity_id in entity_ids:
+        state = hass.states.get(entity_id)
+        members = group_members(state.attributes) if state is not None else None
+        if members:
+            out.extend(m for m in members if m not in out)
+    return out
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({vol.Required("type"): "lovi/activity/stats"})
+@websocket_api.async_response
+async def ws_stats(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    runtime = _runtime(hass)
+    if runtime is None:
+        connection.send_error(msg["id"], "not_ready", "Activity is not running")
+        return
+    result: dict[str, Any] = {"database": runtime.store is not None, "waiting": len(runtime.pending)}
+    if runtime.store is not None:
+        try:
+            result.update(await hass.async_add_executor_job(runtime.store.stats))
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("[ACTIVITY] Could not read stats")
+            connection.send_error(msg["id"], "read_failed", "Could not read stats")
+            return
+    connection.send_result(msg["id"], result)

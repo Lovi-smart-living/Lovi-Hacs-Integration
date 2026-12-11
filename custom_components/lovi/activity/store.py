@@ -23,10 +23,15 @@ from typing import Any, Iterable
 
 _LOGGER = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 DEFAULT_RETENTION_DAYS = 90
-DEFAULT_MAX_ROWS = 200_000
+# Measured: about 300 bytes per row with indexes, so 100,000 rows is about
+# 30 MB at most. A busy home makes a few hundred rows a day, so the 90 days
+# limit is normally reached first (estimate: 20k to 45k rows, 6 to 14 MB).
+DEFAULT_MAX_ROWS = 100_000
+# Damaged database files moved aside. Only the newest is kept, for support.
+KEEP_DAMAGED_FILES = 1
 MAX_LIST_LIMIT = 500
 
 _SCHEMA = """
@@ -48,9 +53,7 @@ CREATE TABLE IF NOT EXISTS events (
     matched_by TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_entity ON events (entity_id, id);
-CREATE INDEX IF NOT EXISTS idx_events_area ON events (area_id, id);
 CREATE INDEX IF NOT EXISTS idx_events_actor ON events (actor_id, id);
-CREATE INDEX IF NOT EXISTS idx_events_ts ON events (ts);
 """
 
 _COLUMNS = (
@@ -77,6 +80,11 @@ def _migrate(conn: sqlite3.Connection, version: int) -> None:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
         if "matched_by" not in columns:
             conn.execute("ALTER TABLE events ADD COLUMN matched_by TEXT")
+    if version < 3:
+        # Room filters use entity ids, and the daily prune can scan. These two
+        # indexes cost about 70 bytes a row for little gain.
+        conn.execute("DROP INDEX IF EXISTS idx_events_area")
+        conn.execute("DROP INDEX IF EXISTS idx_events_ts")
 
 
 def _row_to_event(row: sqlite3.Row) -> dict[str, Any]:
@@ -169,6 +177,26 @@ class ActivityStore:
                 os.replace(self._path + suffix, target + suffix)
             except FileNotFoundError:
                 pass
+        self._remove_old_damaged_files()
+
+    def _remove_old_damaged_files(self) -> None:
+        directory = os.path.dirname(self._path) or "."
+        prefix = os.path.basename(self._path) + ".damaged-"
+        stamps = sorted(
+            {
+                name[len(prefix):].split("-")[0]
+                for name in os.listdir(directory)
+                if name.startswith(prefix) and name[len(prefix):].split("-")[0].isdigit()
+            },
+            key=int,
+            reverse=True,
+        )
+        for stamp in stamps[KEEP_DAMAGED_FILES:]:
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    os.remove(os.path.join(directory, prefix + stamp + suffix))
+                except FileNotFoundError:
+                    pass
 
     def close(self) -> None:
         with self._lock:
@@ -274,6 +302,26 @@ class ActivityStore:
         with self._lock:
             rows = self._db().execute(sql, params).fetchall()
         return [_row_to_event(r) for r in rows]
+
+    def stats(self) -> dict[str, Any]:
+        """Size and age of the history, for support and the app."""
+        with self._lock:
+            db = self._db()
+            rows, oldest, newest = db.execute("SELECT count(*), min(ts), max(ts) FROM events").fetchone()
+        size = 0
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                size += os.path.getsize(self._path + suffix)
+            except OSError:
+                pass
+        return {
+            "rows": rows,
+            "oldest_ts": oldest,
+            "newest_ts": newest,
+            "file_bytes": size,
+            "max_rows": DEFAULT_MAX_ROWS,
+            "retention_days": DEFAULT_RETENTION_DAYS,
+        }
 
     def count(self) -> int:
         with self._lock:
