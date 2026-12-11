@@ -4,6 +4,9 @@
 //   HA_URL=ws://homeassistant.local:8123/api/websocket HA_TOKEN=<llat> \
 //     node scripts/activity-probe.mjs light.living_room turn_on
 //
+// Through the public tunnel, use wss://<hub>.lovi.life/api/websocket and also set
+// LOVI_WAF_KEY=<key>. It is sent as the X-Lovi-Key header, like the Lovi worker does.
+//
 // Steps: lovi/info -> lovi/control (as a test person) -> lovi/activity/recent.
 // With no arguments it only prints lovi/info and the recent events.
 // Then press a wall switch, run an automation, or tap in the app, and run it again.
@@ -16,7 +19,9 @@ if (!url || !token) {
 }
 const [entityId, service] = process.argv.slice(2)
 
-const ws = new WebSocket(url)
+const wafKey = process.env.LOVI_WAF_KEY
+// Node's built-in WebSocket (undici) accepts a headers option.
+const ws = wafKey ? new WebSocket(url, { headers: { 'X-Lovi-Key': wafKey } }) : new WebSocket(url)
 let nextId = 1
 const pending = new Map()
 
