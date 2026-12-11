@@ -23,7 +23,7 @@ from typing import Any, Iterable
 
 _LOGGER = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 DEFAULT_RETENTION_DAYS = 90
 DEFAULT_MAX_ROWS = 200_000
@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS events (
     actor_name TEXT,
     source TEXT,
     self_reported INTEGER NOT NULL DEFAULT 0,
-    context_id TEXT
+    context_id TEXT,
+    matched_by TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_entity ON events (entity_id, id);
 CREATE INDEX IF NOT EXISTS idx_events_area ON events (area_id, id);
@@ -66,7 +67,16 @@ _COLUMNS = (
     "source",
     "self_reported",
     "context_id",
+    "matched_by",
 )
+
+
+def _migrate(conn: sqlite3.Connection, version: int) -> None:
+    """Bring an older database up to SCHEMA_VERSION. Each step runs once."""
+    if version < 2:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+        if "matched_by" not in columns:
+            conn.execute("ALTER TABLE events ADD COLUMN matched_by TEXT")
 
 
 def _row_to_event(row: sqlite3.Row) -> dict[str, Any]:
@@ -84,6 +94,7 @@ def _row_to_event(row: sqlite3.Row) -> dict[str, Any]:
         "actor_name": row["actor_name"],
         "source": row["source"],
         "self_reported": bool(row["self_reported"]),
+        "matched_by": row["matched_by"],
         "context_id": row["context_id"],
     }
 
@@ -103,6 +114,7 @@ def _event_to_params(event: dict[str, Any]) -> tuple:
         event.get("source"),
         1 if event.get("self_reported") else 0,
         event.get("context_id"),
+        event.get("matched_by"),
     )
 
 
@@ -137,7 +149,10 @@ class ActivityStore:
             if version > SCHEMA_VERSION:
                 # A newer version of the integration made this file. Do not touch it.
                 raise sqlite3.DatabaseError(f"database schema {version} is newer than {SCHEMA_VERSION}")
-            conn.executescript(_SCHEMA)
+            if version == 0:
+                conn.executescript(_SCHEMA)
+            else:
+                _migrate(conn, version)
             conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             conn.commit()
             conn.execute("SELECT count(*) FROM events").fetchone()

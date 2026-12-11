@@ -367,3 +367,53 @@ async def test_write_failure_keeps_events_for_retry(hass, started):
     await hass.async_block_till_done()
     assert len(started.pending) == 0
     assert started.store.count() == 1
+
+
+async def test_slow_device_after_context_window(hass, hass_ws_client, started):
+    """The device confirms after Home Assistant dropped the command's context."""
+
+    async def slow_turn_on(call):
+        return None  # state arrives later, from the device
+
+    hass.states.async_set("switch.zero", "off")
+    hass.services.async_register("switch", "turn_on", slow_turn_on)
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {
+            "id": 1,
+            "type": "lovi/control",
+            "actor": RAVI,
+            "domain": "switch",
+            "service": "turn_on",
+            "target": {"entity_id": "switch.zero"},
+        }
+    )
+    assert (await client.receive_json())["success"]
+    hass.states.async_set("switch.zero", "on")  # fresh context, no user
+    await hass.async_block_till_done()
+    event = (await recent(client, entity_id="switch.zero"))[0]
+    assert event["cause"] == "person"
+    assert event["actor_name"] == "Ravi"
+    assert event["matched_by"] == "time"
+
+
+async def test_fast_device_is_matched_by_context(hass, hass_ws_client, started, fake_light):
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {
+            "id": 1,
+            "type": "lovi/control",
+            "actor": RAVI,
+            "domain": "light",
+            "service": "turn_on",
+            "target": {"entity_id": "light.hall"},
+        }
+    )
+    assert (await client.receive_json())["success"]
+    await hass.async_block_till_done()
+    hass.states.async_set("light.hall", "off")  # wall switch
+    hass.states.async_set("light.hall", "on")  # wall switch again, same as asked
+    await hass.async_block_till_done()
+    events = await recent(client, entity_id="light.hall")
+    assert [e["cause"] for e in events] == ["device", "device", "person"]
+    assert events[2]["matched_by"] == "context"

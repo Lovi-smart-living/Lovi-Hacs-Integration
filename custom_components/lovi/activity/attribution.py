@@ -23,6 +23,14 @@ The cause is one of:
   device      no user and no known parent: a wall switch, a remote, or the
               device itself
   unknown     a parent exists but it is not remembered any more
+
+Slow devices: Home Assistant keeps a command's context on an entity for only
+5 seconds (CONTEXT_RECENT_TIME_SECONDS). Some Tuya devices confirm later than
+that, so the change arrives with a fresh context and looks like a wall switch.
+For those, a second rule applies: if a Lovi command for the same entity asked
+for this result in the last EXPECT_WINDOW_SECONDS, the change is credited to
+that person with ``matched_by = "time"``. A match by context is
+``matched_by = "context"``. Each command can be matched once per entity.
 """
 
 from __future__ import annotations
@@ -80,6 +88,49 @@ MAX_CHAIN_DEPTH = 6
 
 MAX_FIELD_LENGTH = 64
 
+MATCHED_BY_CONTEXT = "context"
+MATCHED_BY_TIME = "time"
+EXPECT_WINDOW_SECONDS = 20.0
+MAX_EXPECTATIONS = 500
+
+# The states a service is expected to produce. A service not listed here
+# accepts any change (for example toggle or set_temperature).
+_EXPECTED_STATES: dict[str, frozenset[str]] = {
+    "turn_off": frozenset({"off"}),
+    "open_cover": frozenset({"open", "opening"}),
+    "close_cover": frozenset({"closed", "closing"}),
+    "lock": frozenset({"locked", "locking"}),
+    "unlock": frozenset({"unlocked", "unlocking", "open"}),
+    "open_valve": frozenset({"open", "opening"}),
+    "close_valve": frozenset({"closed", "closing"}),
+}
+
+
+def expected_states(service: str) -> frozenset[str] | None:
+    """States the service should produce. ``turn_on`` accepts anything but off."""
+    return _EXPECTED_STATES.get(service)
+
+
+def _state_matches(service: str, new_state: str) -> bool:
+    if service == "turn_on":
+        return new_state != "off"
+    expected = expected_states(service)
+    return expected is None or new_state in expected
+
+
+def target_entity_ids(service_data: Any, target: Any) -> list[str]:
+    """Entity ids named directly in a service call. Areas and devices are not expanded."""
+    out: list[str] = []
+    for source in (target, service_data):
+        if not isinstance(source, dict):
+            continue
+        value = source.get("entity_id")
+        if isinstance(value, str):
+            value = [v.strip() for v in value.split(",")]
+        if isinstance(value, list):
+            out.extend(v for v in value if isinstance(v, str) and "." in v)
+    return list(dict.fromkeys(out))
+
 
 @dataclass(frozen=True)
 class Actor:
@@ -104,6 +155,15 @@ class Resolution:
     actor: Actor | None = None
     ref: str | None = None
     user_id: str | None = None
+    matched_by: str | None = None
+
+
+@dataclass
+class Expectation:
+    context_id: str
+    actor: Actor
+    service: str
+    expires: float
 
 
 def parse_actor(data: Any) -> Actor:
@@ -144,6 +204,8 @@ class ContextTracker:
         self._ttl = ttl
         self._max_size = max_size
         self._items: OrderedDict[str, Origin] = OrderedDict()
+        self._expect: dict[str, list[Expectation]] = {}
+        self._expect_count = 0
 
     def __len__(self) -> int:
         return len(self._items)
@@ -165,6 +227,62 @@ class ContextTracker:
 
     def add_control(self, context_id: str, actor: Actor) -> None:
         self._add(context_id, KIND_CONTROL, None, actor, None)
+
+    def expect(
+        self,
+        context_id: str,
+        actor: Actor,
+        service: str,
+        entity_ids: list[str],
+        window: float = EXPECT_WINDOW_SECONDS,
+    ) -> None:
+        """Remember that this command should change these entities soon."""
+        expires = self._clock() + window
+        for entity_id in entity_ids:
+            if self._expect_count >= MAX_EXPECTATIONS:
+                self._prune_expectations()
+                if self._expect_count >= MAX_EXPECTATIONS:
+                    return
+            self._expect.setdefault(entity_id, []).append(Expectation(context_id, actor, service, expires))
+            self._expect_count += 1
+
+    def match_expected(self, entity_id: str, new_state: str) -> Expectation | None:
+        """Take the newest live command for this entity that asked for this state."""
+        items = self._expect.get(entity_id)
+        if not items:
+            return None
+        now = self._clock()
+        for i in range(len(items) - 1, -1, -1):
+            item = items[i]
+            if item.expires >= now and _state_matches(item.service, new_state):
+                del items[i]
+                self._expect_count -= 1
+                if not items:
+                    del self._expect[entity_id]
+                return item
+        return None
+
+    def consume_expected(self, entity_id: str, context_id: str) -> None:
+        """A change was matched by context. Its time match must not be used again."""
+        items = self._expect.get(entity_id)
+        if not items:
+            return
+        keep = [e for e in items if e.context_id != context_id]
+        self._expect_count -= len(items) - len(keep)
+        if keep:
+            self._expect[entity_id] = keep
+        else:
+            del self._expect[entity_id]
+
+    def _prune_expectations(self) -> None:
+        now = self._clock()
+        for entity_id in list(self._expect):
+            keep = [e for e in self._expect[entity_id] if e.expires >= now]
+            self._expect_count -= len(self._expect[entity_id]) - len(keep)
+            if keep:
+                self._expect[entity_id] = keep
+            else:
+                del self._expect[entity_id]
 
     def add_run(self, context_id: str, kind: str, ref: str | None, parent_id: str | None) -> None:
         if kind not in (KIND_AUTOMATION, KIND_SCRIPT):
@@ -197,10 +315,16 @@ def resolve(
     context_id: str | None,
     parent_id: str | None,
     user_id: str | None,
+    entity_id: str | None = None,
+    new_state: str | None = None,
 ) -> Resolution:
-    """Explain one state change from its context."""
+    """Explain one state change from its context.
+
+    Give ``entity_id`` and ``new_state`` to allow the slow-device time match.
+    """
     run: Origin | None = None
     actor: Actor | None = None
+    control_id: str | None = None
     seen: set[str] = set()
     current_id = context_id
     current_parent = parent_id
@@ -215,19 +339,27 @@ def resolve(
                 run = origin
             if origin.actor is not None:
                 actor = origin.actor
+                control_id = current_id
                 break
             current_parent = origin.parent_id
         current_id, current_parent = current_parent, None
 
+    if actor is not None and entity_id and control_id:
+        tracker.consume_expected(entity_id, control_id)
+
     if run is not None:
         cause = CAUSE_AUTOMATION if run.kind == KIND_AUTOMATION else CAUSE_SCRIPT
-        return Resolution(cause=cause, actor=actor, ref=run.ref)
+        return Resolution(cause=cause, actor=actor, ref=run.ref, matched_by=MATCHED_BY_CONTEXT if actor else None)
     if actor is not None:
-        return Resolution(cause=CAUSE_PERSON, actor=actor)
+        return Resolution(cause=CAUSE_PERSON, actor=actor, matched_by=MATCHED_BY_CONTEXT)
     if user_id:
         return Resolution(cause=CAUSE_USER, user_id=user_id)
     if parent_id:
         return Resolution(cause=CAUSE_UNKNOWN)
+    if entity_id and new_state is not None:
+        hit = tracker.match_expected(entity_id, new_state)
+        if hit is not None:
+            return Resolution(cause=CAUSE_PERSON, actor=hit.actor, matched_by=MATCHED_BY_TIME)
     return Resolution(cause=CAUSE_DEVICE)
 
 

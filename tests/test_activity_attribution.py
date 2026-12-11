@@ -220,3 +220,109 @@ def test_control_domains_exclude_dangerous_ones():
     for domain in ("homeassistant", "hassio", "shell_command", "python_script", "script_runner", "lovi"):
         assert domain not in at.CONTROL_DOMAINS
     assert "light" in at.CONTROL_DOMAINS and "scene" in at.CONTROL_DOMAINS
+
+
+# --- slow devices: match by time ---------------------------------------------
+
+
+def test_slow_device_is_matched_by_time():
+    # Home Assistant dropped the context: the change arrives as a fresh,
+    # parentless context with no user.
+    clock = Clock()
+    t = make_tracker(clock=clock)
+    t.add_control("c1", RAVI)
+    t.expect("c1", RAVI, "turn_on", ["switch.zero"])
+    clock.now += 5.2
+    r = at.resolve(t, "fresh", None, None, "switch.zero", "on")
+    assert r.cause == at.CAUSE_PERSON
+    assert r.actor == RAVI
+    assert r.matched_by == at.MATCHED_BY_TIME
+
+
+def test_context_match_is_marked_and_uses_up_the_time_match():
+    t = make_tracker()
+    t.add_control("c1", RAVI)
+    t.expect("c1", RAVI, "turn_off", ["switch.zero"])
+    r = at.resolve(t, "c1", None, "llat", "switch.zero", "off")
+    assert r.matched_by == at.MATCHED_BY_CONTEXT
+    # A wall switch press right after must not be credited to Ravi.
+    assert at.resolve(t, "wall", None, None, "switch.zero", "off").cause == at.CAUSE_DEVICE
+
+
+def test_time_match_is_used_once():
+    t = make_tracker()
+    t.expect("c1", RAVI, "turn_on", ["switch.zero"])
+    assert at.resolve(t, "x", None, None, "switch.zero", "on").cause == at.CAUSE_PERSON
+    assert at.resolve(t, "y", None, None, "switch.zero", "on").cause == at.CAUSE_DEVICE
+
+
+def test_time_match_expires():
+    clock = Clock()
+    t = make_tracker(clock=clock)
+    t.expect("c1", RAVI, "turn_on", ["switch.zero"], window=20)
+    clock.now += 21
+    assert at.resolve(t, "x", None, None, "switch.zero", "on").cause == at.CAUSE_DEVICE
+
+
+def test_time_match_needs_the_requested_state():
+    t = make_tracker()
+    t.expect("c1", RAVI, "turn_on", ["switch.zero"])
+    # Someone switched it OFF at the wall: not what Ravi asked for.
+    assert at.resolve(t, "x", None, None, "switch.zero", "off").cause == at.CAUSE_DEVICE
+    assert at.resolve(t, "y", None, None, "switch.zero", "on").cause == at.CAUSE_PERSON
+
+
+def test_time_match_only_for_the_named_entity():
+    t = make_tracker()
+    t.expect("c1", RAVI, "turn_on", ["switch.zero"])
+    assert at.resolve(t, "x", None, None, "switch.master", "on").cause == at.CAUSE_DEVICE
+
+
+def test_time_match_does_not_override_user_or_parent():
+    t = make_tracker()
+    t.expect("c1", RAVI, "turn_on", ["switch.zero"])
+    assert at.resolve(t, "x", None, "llat", "switch.zero", "on").cause == at.CAUSE_USER
+    assert at.resolve(t, "x", "gone", None, "switch.zero", "on").cause == at.CAUSE_UNKNOWN
+
+
+def test_newest_command_wins():
+    priya = at.Actor(id="user-priya", name="Priya", source="voice")
+    t = make_tracker()
+    t.expect("c1", RAVI, "turn_on", ["switch.zero"])
+    t.expect("c2", priya, "turn_on", ["switch.zero"])
+    assert at.resolve(t, "x", None, None, "switch.zero", "on").actor == priya
+
+
+def test_expectations_are_bounded():
+    t = make_tracker()
+    for i in range(at.MAX_EXPECTATIONS + 50):
+        t.expect(f"c{i}", RAVI, "turn_on", [f"light.l{i}"])
+    assert t._expect_count <= at.MAX_EXPECTATIONS
+
+
+@pytest.mark.parametrize(
+    "service,state,ok",
+    [
+        ("turn_on", "on", True),
+        ("turn_on", "heat", True),
+        ("turn_on", "off", False),
+        ("turn_off", "off", True),
+        ("turn_off", "on", False),
+        ("toggle", "on", True),
+        ("open_cover", "opening", True),
+        ("open_cover", "closed", False),
+        ("lock", "locked", True),
+        ("set_temperature", "cool", True),
+    ],
+)
+def test_state_matches(service, state, ok):
+    assert at._state_matches(service, state) is ok
+
+
+def test_target_entity_ids():
+    assert at.target_entity_ids({}, {"entity_id": "light.a"}) == ["light.a"]
+    assert at.target_entity_ids({"entity_id": ["light.a", "light.b"]}, None) == ["light.a", "light.b"]
+    assert at.target_entity_ids({"entity_id": "light.a, light.b"}, {"entity_id": "light.a"}) == ["light.a", "light.b"]
+    assert at.target_entity_ids({}, {"area_id": "hall"}) == []
+    assert at.target_entity_ids({"entity_id": "all"}, None) == []
+    assert at.target_entity_ids(None, None) == []

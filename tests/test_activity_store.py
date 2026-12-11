@@ -175,3 +175,33 @@ def test_newer_schema_is_not_overwritten(tmp_path):
 def test_use_before_open_raises(tmp_path):
     with pytest.raises(RuntimeError):
         st.ActivityStore(str(tmp_path / "x.db")).count()
+
+
+def test_version_1_database_is_migrated(tmp_path):
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(str(path))
+    conn.executescript(
+        """
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, entity_id TEXT NOT NULL,
+            area_id TEXT, from_state TEXT, to_state TEXT, cause TEXT NOT NULL, ref TEXT,
+            user_id TEXT, actor_id TEXT, actor_name TEXT, source TEXT,
+            self_reported INTEGER NOT NULL DEFAULT 0, context_id TEXT
+        );
+        INSERT INTO events (ts, entity_id, cause) VALUES (1.0, 'light.old', 'device');
+        PRAGMA user_version=1;
+        """
+    )
+    conn.commit()
+    conn.close()
+    s = st.ActivityStore(str(path))
+    s.open()
+    old = s.list()
+    assert len(old) == 1 and old[0]["entity_id"] == "light.old" and old[0]["matched_by"] is None
+    s.insert_many([ev(0, matched_by="time")])
+    assert s.list(limit=1)[0]["matched_by"] == "time"
+    s.close()
+    assert not list(tmp_path.glob("old.db.damaged-*"))
+    check = sqlite3.connect(str(path))
+    assert check.execute("PRAGMA user_version").fetchone()[0] == st.SCHEMA_VERSION
+    check.close()

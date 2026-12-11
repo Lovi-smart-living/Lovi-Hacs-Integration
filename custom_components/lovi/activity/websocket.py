@@ -24,7 +24,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 
-from .attribution import CONTROL_DOMAINS, parse_actor
+from .attribution import CONTROL_DOMAINS, parse_actor, target_entity_ids
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -101,6 +101,8 @@ async def ws_control(hass: HomeAssistant, connection: websocket_api.ActiveConnec
     # Remember the person before the call. State changes can arrive before the
     # call returns.
     runtime.tracker.add_control(ctx.id, actor)
+    # Slow devices confirm after Home Assistant drops the context (5 s).
+    runtime.tracker.expect(ctx.id, actor, service, target_entity_ids(msg["service_data"], msg.get("target")))
     try:
         await hass.services.async_call(
             domain,

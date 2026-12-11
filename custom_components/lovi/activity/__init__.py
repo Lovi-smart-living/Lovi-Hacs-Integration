@@ -70,7 +70,7 @@ class ActivityRuntime:
     ) -> dict[str, Any] | None:
         if not should_record(entity_id, old_state, new_state):
             return None
-        result = resolve(self.tracker, context_id, parent_id, user_id)
+        result = resolve(self.tracker, context_id, parent_id, user_id, entity_id, new_state)
         actor = result.actor
         event = {
             "ts": time.time() if now is None else now,
@@ -85,6 +85,7 @@ class ActivityRuntime:
             "actor_name": actor.name if actor else None,
             "source": actor.source if actor else None,
             "self_reported": actor.self_reported if actor else False,
+            "matched_by": result.matched_by,
             "context_id": context_id,
         }
         self.events.append(event)
