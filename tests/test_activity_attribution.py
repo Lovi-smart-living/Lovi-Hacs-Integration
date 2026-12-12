@@ -335,3 +335,34 @@ def test_group_members():
     assert at.group_members({"entity_id": []}) is None
     assert at.group_members({"brightness": 5}) is None
     assert at.group_members(None) is None
+
+
+def test_level_of_light_fan_cover():
+    assert at.level_of("light.a", "on", {"brightness": 153}) == 60
+    assert at.level_of("light.a", "on", {"brightness": 255}) == 100
+    assert at.level_of("light.a", "off", {"brightness": None}) == 0
+    assert at.level_of("light.a", "on", {}) is None  # on/off light: no level
+    assert at.level_of("fan.a", "on", {"percentage": 33}) == 33
+    assert at.level_of("fan.a", "off", {"percentage": 0}) == 0
+    assert at.level_of("cover.a", "open", {"current_position": 40}) == 40
+    assert at.level_of("cover.a", "closed", {}) is None
+    assert at.level_of("switch.a", "on", {"brightness": 100}) is None
+    assert at.level_of("light.a", "unavailable", {"brightness": 100}) is None
+    assert at.level_of("light.a", "on", {"brightness": True}) is None
+
+
+def test_should_record_level():
+    assert at.should_record_level("light.a", "on", 40, 60)
+    assert not at.should_record_level("light.a", "on", 60, 60)
+    assert not at.should_record_level("light.a", "on", 60, None)
+    assert not at.should_record_level("switch.a", "on", 40, 60)
+    assert not at.should_record_level("light.a", "unavailable", 40, 60)
+
+
+def test_color_temp_of():
+    assert at.color_temp_of("light.a", "on", {"color_temp_kelvin": 3000}) == 3000
+    assert at.color_temp_of("light.a", "off", {"color_temp_kelvin": 3000}) is None
+    assert at.color_temp_of("light.a", "on", {}) is None
+    assert at.color_temp_of("fan.a", "on", {"color_temp_kelvin": 3000}) is None
+    assert at.should_record_level("light.a", "on", 60, 60, 3000, 4000)
+    assert not at.should_record_level("light.a", "on", 60, 60, 3000, 3000)

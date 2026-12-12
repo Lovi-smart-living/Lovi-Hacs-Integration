@@ -23,7 +23,7 @@ from typing import Any, Iterable
 
 _LOGGER = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 DEFAULT_RETENTION_DAYS = 90
 # Measured: about 300 bytes per row with indexes, so 100,000 rows is about
@@ -50,7 +50,9 @@ CREATE TABLE IF NOT EXISTS events (
     source TEXT,
     self_reported INTEGER NOT NULL DEFAULT 0,
     context_id TEXT,
-    matched_by TEXT
+    matched_by TEXT,
+    level INTEGER,
+    color_temp INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_events_entity ON events (entity_id, id);
 CREATE INDEX IF NOT EXISTS idx_events_actor ON events (actor_id, id);
@@ -71,6 +73,8 @@ _COLUMNS = (
     "self_reported",
     "context_id",
     "matched_by",
+    "level",
+    "color_temp",
 )
 
 
@@ -85,6 +89,15 @@ def _migrate(conn: sqlite3.Connection, version: int) -> None:
         # indexes cost about 70 bytes a row for little gain.
         conn.execute("DROP INDEX IF EXISTS idx_events_area")
         conn.execute("DROP INDEX IF EXISTS idx_events_ts")
+    if version < 4:
+        # How much a light, fan or cover was on (0-100). Home Assistant stopped
+        # recording light attributes in 2024.8, so this is the only record.
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(events)")}
+        if "level" not in columns:
+            conn.execute("ALTER TABLE events ADD COLUMN level INTEGER")
+        # A light's colour temperature in kelvin, for the same reason.
+        if "color_temp" not in columns:
+            conn.execute("ALTER TABLE events ADD COLUMN color_temp INTEGER")
 
 
 def _row_to_event(row: sqlite3.Row) -> dict[str, Any]:
@@ -104,6 +117,8 @@ def _row_to_event(row: sqlite3.Row) -> dict[str, Any]:
         "self_reported": bool(row["self_reported"]),
         "matched_by": row["matched_by"],
         "context_id": row["context_id"],
+        "level": row["level"] if "level" in row.keys() else None,
+        "color_temp": row["color_temp"] if "color_temp" in row.keys() else None,
     }
 
 
@@ -123,6 +138,8 @@ def _event_to_params(event: dict[str, Any]) -> tuple:
         1 if event.get("self_reported") else 0,
         event.get("context_id"),
         event.get("matched_by"),
+        event.get("level"),
+        event.get("color_temp"),
     )
 
 

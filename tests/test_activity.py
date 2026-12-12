@@ -507,3 +507,45 @@ async def test_info_lists_control_domains(hass, hass_ws_client, started):
     await client.send_json({"id": 1, "type": "lovi/info"})
     result = (await client.receive_json())["result"]
     assert "light" in result["control_domains"] and "homeassistant" not in result["control_domains"]
+
+
+async def test_brightness_is_recorded_and_a_drag_is_one_row(hass, hass_ws_client, started, fake_light):
+    hass.states.async_set("light.hall", "on", {"brightness": 255})
+    await hass.async_block_till_done()
+    # A slider drag: three quick changes, the state stays "on".
+    for b in (200, 170, 153):
+        hass.states.async_set("light.hall", "on", {"brightness": b})
+        await hass.async_block_till_done()
+    client = await hass_ws_client(hass)
+    events = await recent(client)
+    assert len(events) == 2
+    drag, turn_on = events
+    assert (turn_on["from"], turn_on["to"], turn_on["level"]) == ("off", "on", 100)
+    assert (drag["from"], drag["to"], drag["level"]) == ("on", "on", 60)
+    assert drag["cause"] == "device"
+
+
+async def test_same_level_attribute_change_is_not_recorded(hass, hass_ws_client, started, fake_light):
+    hass.states.async_set("light.hall", "on", {"brightness": 153})
+    await hass.async_block_till_done()
+    hass.states.async_set("light.hall", "on", {"brightness": 153, "friendly_name": "Hall"})
+    await hass.async_block_till_done()
+    client = await hass_ws_client(hass)
+    assert len(await recent(client)) == 1
+
+
+async def test_info_lists_level_feature(hass, hass_ws_client, started):
+    client = await hass_ws_client(hass)
+    await client.send_json({"id": 1, "type": "lovi/info"})
+    msg = await client.receive_json()
+    assert "activity_level" in msg["result"]["features"]
+
+
+async def test_color_temp_is_recorded(hass, hass_ws_client, started, fake_light):
+    hass.states.async_set("light.hall", "on", {"brightness": 153, "color_temp_kelvin": 2700})
+    await hass.async_block_till_done()
+    hass.states.async_set("light.hall", "on", {"brightness": 153, "color_temp_kelvin": 5000})
+    await hass.async_block_till_done()
+    client = await hass_ws_client(hass)
+    events = await recent(client)
+    assert [(e["level"], e["color_temp"]) for e in events] == [(60, 5000), (60, 2700)]

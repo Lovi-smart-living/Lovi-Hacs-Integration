@@ -251,3 +251,36 @@ def test_stats(store):
     assert stats["oldest_ts"] == NOW and stats["newest_ts"] == NOW + 5
     assert stats["file_bytes"] > 0
     assert stats["max_rows"] == st.DEFAULT_MAX_ROWS
+
+
+def test_level_is_stored(store):
+    store.insert_many([ev(0, level=60), ev(1)])
+    events = store.list()
+    assert events[0]["level"] is None
+    assert events[1]["level"] == 60
+
+
+def test_version_3_database_gets_the_level_column(tmp_path):
+    path = tmp_path / "v3.db"
+    conn = sqlite3.connect(str(path))
+    conn.executescript(
+        """
+        CREATE TABLE events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, entity_id TEXT NOT NULL,
+            area_id TEXT, from_state TEXT, to_state TEXT, cause TEXT NOT NULL, ref TEXT,
+            user_id TEXT, actor_id TEXT, actor_name TEXT, source TEXT,
+            self_reported INTEGER NOT NULL DEFAULT 0, context_id TEXT, matched_by TEXT
+        );
+        INSERT INTO events (ts, entity_id, cause) VALUES (1.0, 'light.kept', 'device');
+        PRAGMA user_version=3;
+        """
+    )
+    conn.commit()
+    conn.close()
+    s = st.ActivityStore(str(path))
+    s.open()
+    assert s.list()[0]["level"] is None
+    s.insert_many([ev(0, level=25)])
+    assert s.list(limit=1)[0]["level"] == 25
+    s.close()
+    assert not list(tmp_path.glob("v3.db.damaged-*"))

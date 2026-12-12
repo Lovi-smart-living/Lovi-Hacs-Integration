@@ -382,6 +382,71 @@ def resolve(
     return Resolution(cause=CAUSE_DEVICE)
 
 
+# Domains whose "how much" is recorded with each change (0-100).
+LEVEL_DOMAINS = frozenset({"light", "fan", "cover"})
+# A slider drag sends many changes. Changes of one level by the same cause
+# within this time are kept as one row (the last value).
+LEVEL_MERGE_SECONDS = 4.0
+
+
+def level_of(entity_id: str, state: str | None, attributes: Any) -> int | None:
+    """How much the device is on, 0-100. None when it is not known.
+
+    light  brightness (0-255) as a percent; off is 0
+    fan    speed percent; off is 0
+    cover  position percent (0 is closed)
+    """
+    domain = entity_id.partition(".")[0]
+    if domain not in LEVEL_DOMAINS or state is None or state in IGNORED_STATES:
+        return None
+    attrs = attributes if isinstance(attributes, dict) else {}
+    if domain == "cover":
+        pos = attrs.get("current_position")
+        return _pct(pos) if isinstance(pos, (int, float)) and not isinstance(pos, bool) else None
+    if state == "off":
+        return 0
+    if domain == "light":
+        b = attrs.get("brightness")
+        if isinstance(b, (int, float)) and not isinstance(b, bool):
+            return _pct(round(b / 255 * 100))
+        return None
+    pct = attrs.get("percentage")
+    return _pct(pct) if isinstance(pct, (int, float)) and not isinstance(pct, bool) else None
+
+
+def color_temp_of(entity_id: str, state: str | None, attributes: Any) -> int | None:
+    """A light's colour temperature in kelvin while it is on. None otherwise."""
+    if entity_id.partition(".")[0] != "light" or state != "on":
+        return None
+    attrs = attributes if isinstance(attributes, dict) else {}
+    k = attrs.get("color_temp_kelvin")
+    if isinstance(k, (int, float)) and not isinstance(k, bool) and 1000 <= k <= 20000:
+        return int(round(k))
+    return None
+
+
+def _pct(value: float) -> int:
+    return max(0, min(100, int(round(value))))
+
+
+def should_record_level(
+    entity_id: str,
+    state: str | None,
+    old_level: int | None,
+    new_level: int | None,
+    old_ct: int | None = None,
+    new_ct: int | None = None,
+) -> bool:
+    """A level or colour temperature change with no state change."""
+    if state is None or state in IGNORED_STATES:
+        return False
+    if entity_id.partition(".")[0] not in LEVEL_DOMAINS:
+        return False
+    level_changed = new_level is not None and new_level != old_level
+    ct_changed = new_ct is not None and new_ct != old_ct
+    return level_changed or ct_changed
+
+
 def should_record(entity_id: str, old_state: str | None, new_state: str | None) -> bool:
     """Decide if a state change belongs in the activity log."""
     if old_state is None or new_state is None:

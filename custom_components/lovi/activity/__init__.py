@@ -9,7 +9,9 @@ Safety rules:
   * this module must never stop the integration from loading or devices from
     working. Every listener catches and logs its own errors
   * it adds no network traffic and no cloud calls
-  * it never stores state attributes, only the state value before and after
+  * it never stores state attributes, only the state value before and after,
+    and for lights, fans and covers how much it is on (0-100), and a light's
+    colour temperature (kelvin)
   * database work runs in an executor thread, never on the event loop
 """
 
@@ -26,16 +28,20 @@ from .attribution import (
     group_members,
     KIND_AUTOMATION,
     KIND_SCRIPT,
+    LEVEL_MERGE_SECONDS,
     ContextTracker,
+    color_temp_of,
+    level_of,
     resolve,
     should_record,
+    should_record_level,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
 DATA_KEY = "activity"
 BUFFER_SIZE = 500
-FEATURES = ["control", "activity_recent", "activity_list", "activity_clear", "activity_stats"]
+FEATURES = ["control", "activity_recent", "activity_list", "activity_clear", "activity_stats", "activity_level"]
 
 DB_FILENAME = "lovi_activity.db"
 FLUSH_INTERVAL_SECONDS = 5
@@ -68,10 +74,96 @@ class ActivityRuntime:
         user_id: str | None,
         area_id: str | None = None,
         now: float | None = None,
+        level: int | None = None,
+        color_temp: int | None = None,
     ) -> dict[str, Any] | None:
         if not should_record(entity_id, old_state, new_state):
             return None
-        result = resolve(self.tracker, context_id, parent_id, user_id, entity_id, new_state)
+        return self._record(
+            entity_id=entity_id,
+            old_state=old_state,
+            new_state=new_state,
+            context_id=context_id,
+            parent_id=parent_id,
+            user_id=user_id,
+            area_id=area_id,
+            now=now,
+            level=level,
+            color_temp=color_temp,
+        )
+
+    def record_level_change(
+        self,
+        *,
+        entity_id: str,
+        state: str,
+        old_level: int | None,
+        new_level: int | None,
+        context_id: str | None,
+        parent_id: str | None,
+        user_id: str | None,
+        area_id: str | None = None,
+        now: float | None = None,
+        old_ct: int | None = None,
+        new_ct: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Brightness, speed or position changed, the state did not.
+
+        A slider drag sends many changes. When the newest waiting row is a
+        level change of the same entity by the same cause, less than
+        LEVEL_MERGE_SECONDS old, that row takes the new level instead.
+        """
+        if not should_record_level(entity_id, state, old_level, new_level, old_ct, new_ct):
+            return None
+        ts = time.time() if now is None else now
+        result = resolve(self.tracker, context_id, parent_id, user_id, entity_id, state)
+        actor_id = result.actor.id if result.actor else None
+        for event in reversed(self.pending):
+            if event["entity_id"] != entity_id:
+                continue
+            if (
+                event["from"] == event["to"] == state
+                and event["cause"] == result.cause
+                and event["actor_id"] == actor_id
+                and ts - event["ts"] < LEVEL_MERGE_SECONDS
+            ):
+                event["level"] = new_level
+                event["color_temp"] = new_ct
+                event["ts"] = ts
+                event["context_id"] = context_id
+                return event
+            break
+        return self._record(
+            entity_id=entity_id,
+            old_state=state,
+            new_state=state,
+            context_id=context_id,
+            parent_id=parent_id,
+            user_id=user_id,
+            area_id=area_id,
+            now=ts,
+            level=new_level,
+            color_temp=new_ct,
+            result=result,
+        )
+
+    def _record(
+        self,
+        *,
+        entity_id: str,
+        old_state: str | None,
+        new_state: str | None,
+        context_id: str | None,
+        parent_id: str | None,
+        user_id: str | None,
+        area_id: str | None,
+        now: float | None,
+        level: int | None,
+        color_temp: int | None = None,
+        result: Any = None,
+    ) -> dict[str, Any]:
+        if result is None:
+            result = resolve(self.tracker, context_id, parent_id, user_id, entity_id, new_state)
         actor = result.actor
         event = {
             "ts": time.time() if now is None else now,
@@ -88,6 +180,8 @@ class ActivityRuntime:
             "self_reported": actor.self_reported if actor else False,
             "matched_by": result.matched_by,
             "context_id": context_id,
+            "level": level,
+            "color_temp": color_temp,
         }
         self.events.append(event)
         self.pending.append(event)
@@ -218,11 +312,31 @@ def async_start(hass: Any, domain: str) -> Callable[[], None]:
             old = data.get("old_state")
             new = data.get("new_state")
             entity_id = data.get("entity_id", "")
-            if old is None or new is None or old.state == new.state:
+            if old is None or new is None:
                 return
             if group_members(new.attributes) is not None:
                 return  # the members are recorded instead
             ctx = event.context
+            new_level = level_of(entity_id, new.state, new.attributes)
+            new_ct = color_temp_of(entity_id, new.state, new.attributes)
+            if old.state == new.state:
+                old_level = level_of(entity_id, old.state, old.attributes)
+                old_ct = color_temp_of(entity_id, old.state, old.attributes)
+                if new_level == old_level and new_ct == old_ct:
+                    return
+                runtime.record_level_change(
+                    entity_id=entity_id,
+                    state=new.state,
+                    old_level=old_level,
+                    new_level=new_level,
+                    old_ct=old_ct,
+                    new_ct=new_ct,
+                    context_id=ctx.id,
+                    parent_id=ctx.parent_id,
+                    user_id=ctx.user_id,
+                    area_id=_area_for(hass, entity_id),
+                )
+                return
             runtime.record_state_change(
                 entity_id=entity_id,
                 old_state=old.state,
@@ -231,6 +345,8 @@ def async_start(hass: Any, domain: str) -> Callable[[], None]:
                 parent_id=ctx.parent_id,
                 user_id=ctx.user_id,
                 area_id=_area_for(hass, entity_id),
+                level=new_level,
+                color_temp=new_ct,
             )
         except Exception:  # noqa: BLE001 - must never affect devices
             _LOGGER.exception("[ACTIVITY] Could not record a state change")
